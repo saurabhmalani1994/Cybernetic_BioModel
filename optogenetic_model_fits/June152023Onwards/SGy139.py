@@ -11,15 +11,17 @@ from matplotlib.ticker import (MultipleLocator, AutoMinorLocator)
 def get_pars(kE = 3.54996268e-02,
              kE_basal = 5.92764941e-04,
              nE =  2.56241667e+00,
-             KE = 1.14559216e-02):
+             KE = 1.14559216e-02,
+             time_delay = 4.36486878e+00):
 
-    return kE, kE_basal, nE, KE
+    return kE, kE_basal, nE, KE, time_delay
 
-def SGy139_ODE(t, x, parameters, pulse, time_delay=4.36486878e+00):
+def SGy139_ODE(t, x, parameters, pulse):
+    # Unpack Parameters
+    kE, kE_basal, nE, KE, time_delay = parameters   
+
     if callable(pulse):
         pulse = pulse(t - time_delay)
-    # Unpack Parameters
-    kE, kE_basal, nE, KE = parameters
 
     mu = x
     dxdt = kE_basal + kE * (pulse ** nE) / (pulse ** nE + KE ** nE) - (mu) * x
@@ -238,6 +240,8 @@ def integrate(x0, time_arr, pulse_fun, parameters=None):
         parameters = get_pars()
 
     for i in range(len(time_arr) - 1):
+        if time_arr[i+1] == time_arr[i]:
+            continue
         t_eval = np.linspace(time_arr[i], time_arr[i+1], 100)
         sol = solve_ivp(SGy139_ODE, [time_arr[i], time_arr[i+1]], x0, t_eval=t_eval, args=(parameters, pulse_fun,))
         x0 = sol.y[:, -1]
@@ -255,10 +259,11 @@ def integrate(x0, time_arr, pulse_fun, parameters=None):
 def optimizeLight(x0, L0, t_history, L_history, setpoint, time_horizon, sampling_rate, initial_light_arr=None, parameters=None):
     if parameters is None:
         parameters = get_pars()
-    time_array = np.arange(sampling_rate, time_horizon, sampling_rate)
+    time_delay = parameters[-1]
+    time_array = np.arange(sampling_rate, time_horizon-time_delay, sampling_rate)
 
     if initial_light_arr is None:
-        initial_light_arr = L0 * np.ones(len(time_array))
+        initial_light_arr = 0.05 * np.ones(len(time_array))
 
 
 
@@ -269,19 +274,76 @@ def optimizeLight(x0, L0, t_history, L_history, setpoint, time_horizon, sampling
         def pulse_fun(t):
             if t < full_time_array[0]:
                 return full_light_array[0]
-            elif t > full_time_array[-1]:
+            elif t >= full_time_array[-1]:
                 return full_light_array[-1]
             else:
-                return full_light_array[full_time_array > t][0] 
+                return full_light_array[full_time_array >= t][0] 
         t_arr, _, mu_arr = integrate(x0, np.arange(0, time_horizon, sampling_rate), pulse_fun, parameters)
 
         if callable(setpoint):
-            return np.mean(((mu_arr - setpoint(t_arr + t_history[-1])))**2)
+            output = np.mean(((mu_arr - setpoint(t_arr + t_history[-1])))**2)
         else:
-            return np.mean(((mu_arr - setpoint))**2)
+            output = np.mean(((mu_arr - setpoint))**2)
+
+        return output #+ 0. * np.mean((L_history[-1] - x[0])**2) 
     
     bounds = [(0, 0.1) for _ in range(len(time_array))]
 
-    res = minimize(objective, initial_light_arr, bounds=bounds, method='SLSQP')
+    # res = minimize(objective, initial_light_arr, bounds=bounds, method='SLSQP', options={'ftol': 1e-10, 'maxiter':1000, 'eps': 1e-12})
+    res = minimize(objective, initial_light_arr, bounds=bounds, method='Powell', options={'ftol': 1e-10, 'maxiter':10000, 'eps': 1e-12})
+
+    # print(res)
 
     return res.x
+
+
+
+def optimizeLight_polynomial(x0, L0, t_history, L_history, setpoint, time_horizon, sampling_rate, poly_order=3, par_guess=None, time_shift=0, parameters=None):
+    if parameters is None:
+        parameters = get_pars()
+    time_array = np.arange(sampling_rate, time_horizon, sampling_rate)
+
+    if par_guess is None:
+        par_guess = np.zeros(poly_order)
+        par_guess[-1] = L0
+
+    def polynomial_fun(t, x, time_shift=0, constrain=True):
+        t = t - time_shift
+        output = np.polyval(x, t)
+        if constrain:
+            output[output < 0] = 0
+            output[output > 0.1] = 0.1
+        return output
+
+    def objective(x):
+        full_time_array = np.concatenate((t_history-t_history[-1], time_array))
+        full_light_array = np.concatenate((L_history, polynomial_fun(time_array, x, time_shift)))
+
+        def pulse_fun(t):
+            if t < full_time_array[0]:
+                return full_light_array[0]
+            elif t > full_time_array[-1]:
+                return full_light_array[-1]
+            else:
+                return full_light_array[full_time_array >= t][0] 
+        t_arr, _, mu_arr = integrate(x0, time_array, pulse_fun, parameters)
+
+        if callable(setpoint):
+            output = np.mean(((mu_arr - setpoint(t_arr + t_history[-1])))**2)
+        else:
+            output = np.mean(((mu_arr - setpoint))**2)
+
+        return output + np.mean((polynomial_fun(time_array, x, time_shift) - polynomial_fun(time_array, x, time_shift, constrain=False))**2)
+    
+    bounds = [(0, 0.1) for _ in range(len(time_array))]
+
+    res = minimize(objective, par_guess, method='BFGS', options={'maxiter':1000, 'eps': 1e-10})
+    # res = minimize(objective, par_guess, bounds=bounds, method='Powell', options={'ftol': 1e-10, 'maxiter':10000, 'eps': 1e-12})
+
+    # print(res)
+    # assert False
+
+    return polynomial_fun(time_array, res.x, time_shift), res.x
+
+
+
